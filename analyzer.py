@@ -1,8 +1,11 @@
 import os
+import webbrowser
 import spotipy
 from spotipy.oauth2 import SpotifyClientCredentials
 import matplotlib.pyplot as plt
+import plotly.graph_objects as go
 from dotenv import load_dotenv
+from requests.exceptions import ConnectionError, Timeout
 
 
 load_dotenv()
@@ -10,16 +13,39 @@ load_dotenv()
 
 def get_spotify_client():
     """Initialize and return Spotify client."""
+    client_id = os.getenv("SPOTIPY_CLIENT_ID")
+    client_secret = os.getenv("SPOTIPY_CLIENT_SECRET")
+
+    if not client_id or not client_secret:
+        missing = []
+        if not client_id:
+            missing.append("SPOTIPY_CLIENT_ID")
+        if not client_secret:
+            missing.append("SPOTIPY_CLIENT_SECRET")
+        raise SystemExit(
+            f"Error: Missing Spotify credentials: {', '.join(missing)}\n"
+            "Please set them in a .env file or as environment variables.\n"
+            "See .env.example for the required format."
+        )
+
     client_credentials_manager = SpotifyClientCredentials(
-        client_id=os.getenv("SPOTIPY_CLIENT_ID"),
-        client_secret=os.getenv("SPOTIPY_CLIENT_SECRET")
+        client_id=client_id,
+        client_secret=client_secret
     )
     return spotipy.Spotify(client_credentials_manager=client_credentials_manager)
 
 
 def search_track(sp, query):
     """Search for a track and return the first result."""
-    results = sp.search(q=query, type="track", limit=1)
+    try:
+        results = sp.search(q=query, type="track", limit=1)
+    except spotipy.SpotifyException as e:
+        print(f"Spotify API error searching for '{query}': {e}")
+        return None
+    except (ConnectionError, Timeout) as e:
+        print(f"Network error searching for '{query}': {e}")
+        return None
+
     if results["tracks"]["items"]:
         return results["tracks"]["items"][0]
     return None
@@ -27,7 +53,15 @@ def search_track(sp, query):
 
 def get_audio_features(sp, track_id):
     """Get audio features for a track."""
-    features = sp.audio_features([track_id])
+    try:
+        features = sp.audio_features([track_id])
+    except spotipy.SpotifyException as e:
+        print(f"Spotify API error getting audio features: {e}")
+        return None
+    except (ConnectionError, Timeout) as e:
+        print(f"Network error getting audio features: {e}")
+        return None
+
     if features and features[0]:
         return features[0]
     return None
@@ -40,6 +74,8 @@ def analyze_track(sp, query):
         print(f"Track not found: {query}")
         return None
 
+    artist = track["artists"][0]["name"] if track["artists"] else "Unknown Artist"
+
     features = get_audio_features(sp, track["id"])
     if not features:
         print(f"Could not get audio features for: {track['name']}")
@@ -47,7 +83,7 @@ def analyze_track(sp, query):
 
     return {
         "name": track["name"],
-        "artist": track["artists"][0]["name"],
+        "artist": artist,
         "tempo": features["tempo"],
         "energy": features["energy"],
         "danceability": features["danceability"],
@@ -116,6 +152,85 @@ def plot_tempo_comparison(tracks_data):
     print("Plot saved to tempo_comparison.png")
 
 
+def plot_radar_chart(tracks_data):
+    """Create an interactive Plotly radar/spider chart comparing features per track."""
+    if not tracks_data:
+        return
+
+    features = ["energy", "danceability", "valence", "acousticness", "instrumentalness"]
+    fig = go.Figure()
+
+    for track in tracks_data:
+        values = [track[f] for f in features]
+        values.append(values[0])  # close the polygon
+        fig.add_trace(go.Scatterpolar(
+            r=values,
+            theta=features + [features[0]],
+            fill="toself",
+            name=f"{track['name']} — {track['artist']}",
+        ))
+
+    fig.update_layout(
+        polar=dict(radialaxis=dict(visible=True, range=[0, 1])),
+        title="Audio Features Radar Chart",
+        showlegend=True,
+    )
+
+    fig.write_html("radar_chart.html")
+    webbrowser.open("radar_chart.html")
+    print("Interactive radar chart saved to radar_chart.html")
+
+
+def plot_interactive_comparison(tracks_data):
+    """Create an interactive Plotly grouped bar chart with hover details."""
+    if not tracks_data:
+        return
+
+    features = ["energy", "danceability", "valence", "acousticness", "instrumentalness"]
+    fig = go.Figure()
+
+    for feature in features:
+        fig.add_trace(go.Bar(
+            name=feature.capitalize(),
+            x=[f"{t['name']} — {t['artist']}" for t in tracks_data],
+            y=[t[feature] for t in tracks_data],
+            hovertemplate="%{x}<br>" + feature.capitalize() + ": %{y:.3f}<extra></extra>",
+        ))
+
+    fig.update_layout(
+        barmode="group",
+        title="Interactive Audio Feature Comparison",
+        yaxis_title="Score",
+        xaxis_title="Track",
+        yaxis=dict(range=[0, 1]),
+    )
+
+    fig.write_html("interactive_comparison.html")
+    webbrowser.open("interactive_comparison.html")
+    print("Interactive comparison chart saved to interactive_comparison.html")
+
+
+def print_summary(tracks_data):
+    """Print summary statistics for the analyzed tracks."""
+    if not tracks_data:
+        return
+
+    print("\n" + "=" * 50)
+    print("  SUMMARY STATISTICS")
+    print("=" * 50)
+
+    most_danceable = max(tracks_data, key=lambda t: t["danceability"])
+    most_energetic = max(tracks_data, key=lambda t: t["energy"])
+    highest_tempo = max(tracks_data, key=lambda t: t["tempo"])
+    most_acoustic = max(tracks_data, key=lambda t: t["acousticness"])
+
+    print(f"  Most Danceable:  {most_danceable['name']} ({most_danceable['danceability']:.2f})")
+    print(f"  Most Energetic:  {most_energetic['name']} ({most_energetic['energy']:.2f})")
+    print(f"  Highest Tempo:   {highest_tempo['name']} ({highest_tempo['tempo']:.0f} BPM)")
+    print(f"  Most Acoustic:   {most_acoustic['name']} ({most_acoustic['acousticness']:.2f})")
+    print("=" * 50)
+
+
 def main():
     sp = get_spotify_client()
 
@@ -151,9 +266,15 @@ def main():
             print(f"       Tempo: {data['tempo']:.0f} BPM | Energy: {data['energy']:.2f} | Danceability: {data['danceability']:.2f}")
 
     if tracks_data:
-        print("\nGenerating visualizations...")
+        print("\nGenerating Matplotlib visualizations...")
         plot_features(tracks_data)
         plot_tempo_comparison(tracks_data)
+
+        print("\nGenerating Plotly interactive visualizations...")
+        plot_radar_chart(tracks_data)
+        plot_interactive_comparison(tracks_data)
+
+        print_summary(tracks_data)
     else:
         print("No tracks to visualize.")
 
